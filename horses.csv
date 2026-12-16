@@ -1,0 +1,7 @@
+name;speed;max_stamina;ability;feature
+Storm;60;115;BURST;Сильный рывок
+Whisp;80;92;FAST_START;Быстрый старт
+Thunder;45;150;ENDURANCE;Высокая выносливость
+Shadow;75;107;AGILITY;Ловкость
+Blaze;65;105;ACCELERATION;Ускорение
+Titan;50;190;RESERVE;Большой запас сил

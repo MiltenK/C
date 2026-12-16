@@ -9,8 +9,12 @@ typedef enum {
 
 Weather weather_random(void);
 
-const char *weather_name(Weather weather);
+const char *weather_name(
+    Weather weather
+);
 
-int weather_percent(Weather weather);
+int weather_percent(
+    Weather weather
+);
 
 #endif

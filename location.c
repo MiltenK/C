@@ -2,128 +2,185 @@
 
 #include <stdlib.h>
 
-int location_init(Location *location,
-                  const char *name,
-                  LocationType type,
-                  int length,
-                  int capacity)
+/*
+ * Инициализация локации.
+ */
+
+int location_init(
+    Location *location,
+    const char *name,
+    LocationType type,
+    int length,
+    int capacity)
 {
-    if (location == NULL ||
-        capacity < 1 ||
-        length < 1) {
+    if (!location ||
+        length < 1 ||
+        capacity < 1) {
+
         return 0;
     }
 
-    *location = (Location){0};
+    *location = (Location){
 
-    location->name = name;
-    location->type = type;
-    location->length = length;
+        .name = name,
 
-    location->horse_count = 0;
-    location->capacity = capacity;
-    location->is_full = false;
+        .type = type,
+
+        .length = length,
+
+        .capacity = capacity
+    };
+
+    /*
+     * Выделяем память под список лошадей.
+     */
 
     location->horses = calloc(
+
         (size_t)capacity,
+
         sizeof *location->horses
     );
 
-    if (location->horses == NULL) {
+    if (!location->horses) {
+
         return 0;
     }
 
-    if (pthread_mutex_init(&location->mutex, NULL) != 0) {
+    /*
+     * Создаем mutex локации.
+     */
+
+    if (pthread_mutex_init(
+            &location->mutex,
+            NULL
+        ) != 0) {
+
         free(location->horses);
+
         location->horses = NULL;
+
         return 0;
     }
 
     return 1;
 }
 
+/*
+ * Удаление локации.
+ */
+
 void location_destroy(Location *location)
 {
-    pthread_mutex_destroy(&location->mutex);
+    pthread_mutex_destroy(
+        &location->mutex
+    );
 
     free(location->horses);
-
-    location->horses = NULL;
-    location->horse_count = 0;
-    location->is_full = false;
 }
 
 /*
- * Лошадь пытается зайти в локацию.
- *
- *  1 — успешно.
- *  0 — локация заполнена.
- * -1 — ошибка.
+ * Вход лошади в локацию.
  */
-int location_enter(Horse *horse, Location *location)
+
+int location_enter(
+    Horse *horse,
+    Location *location)
 {
-    if (horse == NULL || location == NULL) {
+    if (!horse || !location) {
+
         return LOCATION_ERROR;
     }
 
-    pthread_mutex_lock(&location->mutex);
+    /*
+     * Начало критической секции.
+     */
 
-    /* Проверяем, нет ли уже этой лошади внутри. */
+    pthread_mutex_lock(
+        &location->mutex
+    );
 
-    for (int i = 0; i < location->horse_count; ++i) {
+    int result = LOCATION_FULL;
+
+    /*
+     * Проверяем, находится ли лошадь
+     * уже внутри этой локации.
+     */
+
+    for (int i = 0;
+         i < location->horse_count;
+         ++i) {
+
         if (location->horses[i] == horse) {
 
-            pthread_mutex_unlock(&location->mutex);
+            result = LOCATION_ERROR;
 
-            return LOCATION_ERROR;
+            goto done;
         }
     }
 
-    /* Проверяем вместимость локации. */
+    /*
+     * Проверяем наличие свободного места.
+     */
 
-    if (location->is_full) {
+    if (!location->is_full) {
 
-        pthread_mutex_unlock(&location->mutex);
+        location->horses[
+            location->horse_count++
+        ] = horse;
 
-        return LOCATION_FULL;
+        location->is_full =
+            location->horse_count ==
+            location->capacity;
+
+        result = LOCATION_OK;
     }
 
-    /* Добавляем лошадь в список. */
+done:
 
-    location->horses[location->horse_count] = horse;
+    pthread_mutex_unlock(
+        &location->mutex
+    );
 
-    ++location->horse_count;
+    /*
+     * Конец критической секции.
+     */
 
-    /* Обновляем флаг заполненности. */
-
-    if (location->horse_count >= location->capacity) {
-        location->is_full = true;
-    }
-
-    pthread_mutex_unlock(&location->mutex);
-
-    return LOCATION_OK;
+    return result;
 }
 
 /*
- * Лошадь покидает локацию.
- *
- *  1 — успешно.
- * -1 — лошадь не найдена или ошибка.
+ * Выход лошади из локации.
  */
-int location_leave(Horse *horse, Location *location)
+
+int location_leave(
+    Horse *horse,
+    Location *location)
 {
-    if (horse == NULL || location == NULL) {
+    if (!horse || !location) {
+
         return LOCATION_ERROR;
     }
 
-    pthread_mutex_lock(&location->mutex);
+    pthread_mutex_lock(
+        &location->mutex
+    );
 
-    for (int i = 0; i < location->horse_count; ++i) {
+    int result = LOCATION_ERROR;
+
+    /*
+     * Ищем лошадь в массиве.
+     */
+
+    for (int i = 0;
+         i < location->horse_count;
+         ++i) {
 
         if (location->horses[i] == horse) {
 
-            /* Сдвигаем оставшиеся элементы списка. */
+            /*
+             * Сдвигаем элементы массива.
+             */
 
             for (int j = i + 1;
                  j < location->horse_count;
@@ -133,19 +190,21 @@ int location_leave(Horse *horse, Location *location)
                     location->horses[j];
             }
 
-            --location->horse_count;
-
-            location->horses[location->horse_count] = NULL;
+            location->horses[
+                --location->horse_count
+            ] = NULL;
 
             location->is_full = false;
 
-            pthread_mutex_unlock(&location->mutex);
+            result = LOCATION_OK;
 
-            return LOCATION_OK;
+            break;
         }
     }
 
-    pthread_mutex_unlock(&location->mutex);
+    pthread_mutex_unlock(
+        &location->mutex
+    );
 
-    return LOCATION_ERROR;
+    return result;
 }

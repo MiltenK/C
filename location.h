@@ -9,6 +9,7 @@
 typedef enum {
     MEADOW,
     FOOTHILL,
+    COUNTRY_ROAD,
     MOUNTAIN,
     SWAMP,
     LOCATION_COUNT
@@ -21,6 +22,7 @@ typedef enum {
 } LocationResult;
 
 typedef struct {
+
     const char *name;
 
     LocationType type;
@@ -28,6 +30,7 @@ typedef struct {
     int length;
 
     int horse_count;
+
     int capacity;
 
     bool is_full;
@@ -38,16 +41,26 @@ typedef struct {
 
 } Location;
 
-int location_init(Location *location,
-                  const char *name,
-                  LocationType type,
-                  int length,
-                  int capacity);
+int location_init(
+    Location *location,
+    const char *name,
+    LocationType type,
+    int length,
+    int capacity
+);
 
-void location_destroy(Location *location);
+void location_destroy(
+    Location *location
+);
 
-int location_enter(Horse *horse, Location *location);
+int location_enter(
+    Horse *horse,
+    Location *location
+);
 
-int location_leave(Horse *horse, Location *location);
+int location_leave(
+    Horse *horse,
+    Location *location
+);
 
 #endif

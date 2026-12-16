@@ -3,8 +3,11 @@
 
 #include "horse.h"
 
-int simulation_run(Horse *horses,
-                   int count,
-                   unsigned seed);
+int simulation_run(
+    Horse *horses,
+    int count,
+    unsigned seed,
+    unsigned delay_ms
+);
 
 #endif

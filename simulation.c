@@ -1,51 +1,112 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "simulation.h"
 #include "location.h"
+#include "road.h"
 #include "weather.h"
-#include <windows.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
-#include <stdbool.h>
 #include <pthread.h>
 
-/* Настройки локаций. */
-#define TICK_DELAY_MS 1000
-#define MEADOW_LENGTH 200
-#define FOOTHILL_LENGTH 300
-#define MOUNTAIN_LENGTH 450
-#define SWAMP_LENGTH 250
+#ifdef _WIN32
 
+#include <windows.h>
+
+#else
+
+#include <time.h>
+#include <errno.h>
+
+#endif
+
+/*
+ * Настройки локаций.
+ */
+
+#define MEADOW_LENGTH 200
+
+#define FOOTHILL_LENGTH 300
+
+#define MOUNTAIN_LENGTH 450
+
+#define SWAMP_LENGTH 250
 
 #define MOUNTAIN_LIMIT 10
 
 #define SWAMP_SPEED_PERCENT 60
+
 #define SWAMP_FATIGUE_LIMIT 70
+
+/*
+ * Расход стамины за один такт движения.
+ *
+ * MEADOW       = 2
+ * FOOTHILL     = 3
+ * COUNTRY_ROAD = 3
+ * MOUNTAIN     = 4
+ * SWAMP        = 4
+ */
+
+static const int stamina_cost[LOCATION_COUNT] = {
+
+    2,
+
+    3,
+
+    3,
+
+    4,
+
+    4
+};
 
 /*
  * Общая структура симуляции.
  */
 
 typedef struct {
+
     Horse *horses;
 
     int count;
+
     int completed;
+
+    int ready_threads;
 
     Location locations[LOCATION_COUNT];
 
+    CountryRoad road;
+
     Weather foothill_weather;
+
     Weather swamp_weather;
 
     pthread_mutex_t mutex;
 
     pthread_cond_t work_available;
+
     pthread_cond_t step_completed;
+
+    pthread_cond_t workers_ready;
 
     unsigned long generation;
 
+    unsigned long race_tick;
+
     bool stop;
+
     bool started;
+
+#ifdef _WIN32
+
+    LARGE_INTEGER timer_frequency;
+
+#endif
 
 } Simulation;
 
@@ -54,114 +115,226 @@ typedef struct {
  */
 
 typedef struct {
+
     Simulation *simulation;
+
     Horse *horse;
+
+    int worker_id;
 
 } WorkerContext;
 
 /*
- * Завершение гонки для конкретной лошади.
+ * Информация о выполненном шаге.
  */
 
-static void terminate_horse(Simulation *simulation,
-                            Horse *horse,
-                            HorseStatus status)
-{
-    Location *location =
-        &simulation->locations[horse->location_index];
+typedef struct {
 
-    location_leave(horse, location);
+    int distance;
+
+    int effective_speed;
+
+    int ability_percent;
+
+    int stamina_before;
+
+    const char *message;
+
+    RoadStepResult road;
+
+} StepInfo;
+
+/*
+ * =====================================
+ * ИЗМЕРЕНИЕ ВРЕМЕНИ
+ * =====================================
+ */
+
+#ifdef _WIN32
+
+static double time_us(
+    const Simulation *simulation)
+{
+    LARGE_INTEGER counter;
+
+    QueryPerformanceCounter(&counter);
+
+    return
+
+        (double)counter.QuadPart *
+
+        1000000.0 /
+
+        (double)simulation
+            ->timer_frequency.QuadPart;
+}
+
+static void delay_tick(unsigned ms)
+{
+    Sleep(ms);
+}
+
+#else
+
+static double time_us(
+    const Simulation *simulation)
+{
+    (void)simulation;
+
+    struct timespec value;
+
+    clock_gettime(
+        CLOCK_MONOTONIC,
+        &value
+    );
+
+    return
+
+        (double)value.tv_sec *
+        1000000.0 +
+
+        (double)value.tv_nsec /
+        1000.0;
+}
+
+static void delay_tick(unsigned ms)
+{
+    struct timespec delay = {
+
+        (time_t)(ms / 1000),
+
+        (long)(ms % 1000) * 1000000L
+
+    };
+
+    while (
+        nanosleep(&delay, &delay) == -1 &&
+        errno == EINTR
+    ) {
+
+    }
+}
+
+#endif
+
+/*
+ * =====================================
+ * ЗАВЕРШЕНИЕ ГОНКИ ДЛЯ ЛОШАДИ
+ * =====================================
+ */
+
+static void terminate_horse(
+    Simulation *simulation,
+    Horse *horse,
+    HorseStatus status,
+    const char *reason)
+{
+    location_leave(
+
+        horse,
+
+        &simulation->locations[
+            horse->location_index
+        ]
+    );
 
     horse->location_index = -1;
+
     horse->status = status;
+
+    horse->finish_tick =
+        simulation->race_tick;
+
+    horse->lost_reason = reason;
 }
 
 /*
- * Расчёт эффективной скорости.
+ * =====================================
+ * КОЭФФИЦИЕНТ СКОРОСТИ ЛОКАЦИИ
+ * =====================================
  */
 
-static int calculate_speed(const Simulation *simulation,
-                           const Horse *horse,
-                           const Location *location)
+static int terrain_percent(
+    const Simulation *simulation,
+    LocationType type)
 {
-    int percent = 100;
+    switch (type) {
 
-    switch (location->type) {
-
-        case MEADOW:
-            percent = 100;
-            break;
+        /*
+         * Предгорье — влияние погоды.
+         */
 
         case FOOTHILL:
-            percent = weather_percent(
+
+            return weather_percent(
                 simulation->foothill_weather
             );
-            break;
 
-        case MOUNTAIN:
-            percent = 100;
-            break;
+        /*
+         * Болото — постоянный дебаф 40%
+         * и дополнительное влияние погоды.
+         */
 
         case SWAMP:
 
-            /*
-             * Постоянный дебаф болота: -40%.
-             * Дополнительно учитываем погоду.
-             */
+            return
 
-            percent =
                 SWAMP_SPEED_PERCENT *
-                weather_percent(simulation->swamp_weather)
-                / 100;
 
-            break;
+                weather_percent(
+                    simulation->swamp_weather
+                ) / 100;
 
         default:
-            break;
+
+            return 100;
     }
-
-    int speed = (int)(
-        (int64_t)horse->speed * percent / 100
-    );
-
-    /* Не позволяем скорости стать нулевой. */
-
-    if (speed < 1) {
-        speed = 1;
-    }
-
-    return speed;
 }
 
 /*
- * Выполнение одного такта одной лошадью.
+ * =====================================
+ * ОДИН ШАГ ЛОШАДИ
+ * =====================================
  */
 
-static void horse_step(Simulation *simulation,
-                       Horse *horse)
+static StepInfo horse_step(
+    Simulation *simulation,
+    Horse *horse)
 {
+    StepInfo info = {
+
+        .message = "Moving",
+
+        .road = {
+            .section_index = -1
+        },
+
+        .stamina_before = horse->stamina,
+
+        .ability_percent = 100
+
+    };
+
     /*
-     * Лошадь уже завершила гонку
-     * или считается потерянной.
+     * Определяем текущую локацию.
      */
 
-    if (horse->status == LOST ||
-        horse->status == FINISHED) {
-        return;
-    }
-
     Location *location =
-        &simulation->locations[horse->location_index];
+
+        &simulation->locations[
+            horse->location_index
+        ];
 
     /*
-     * Проверяем, достигла ли лошадь
-     * конца текущей локации.
+     * Проверяем достижение конца локации.
      */
 
     if (horse->position >= location->length) {
 
         /*
-         * Луга: ждём готовности всех лошадей.
+         * Луга.
+         *
+         * Ждем готовности всех участников.
          */
 
         if (location->type == MEADOW &&
@@ -171,7 +344,12 @@ static void horse_step(Simulation *simulation,
 
             horse_rest(horse);
 
-            return;
+            info.message =
+
+                "Ready; resting until "
+                "everyone arrives";
+
+            return info;
         }
 
         /*
@@ -181,119 +359,281 @@ static void horse_step(Simulation *simulation,
         if (location->type == SWAMP) {
 
             terminate_horse(
+
                 simulation,
+
                 horse,
-                FINISHED
+
+                FINISHED,
+
+                NULL
             );
 
-            return;
+            info.message = "Finished!";
+
+            return info;
         }
 
         /*
          * Определяем следующую локацию.
          */
 
-        Location *next_location =
+        Location *next =
+
             &simulation->locations[
                 horse->location_index + 1
             ];
 
         /*
          * Проверка усталости перед болотом.
+         *
+         * Если усталость больше 70%,
+         * лошадь считается потерянной.
          */
 
-        if (next_location->type == SWAMP &&
-            horse->fatigue > SWAMP_FATIGUE_LIMIT) {
+        if (next->type == SWAMP &&
+
+            horse_too_tired(
+
+                horse,
+
+                SWAMP_FATIGUE_LIMIT
+            )) {
 
             terminate_horse(
+
                 simulation,
+
                 horse,
-                LOST
+
+                LOST,
+
+                "fatigue above 70% at swamp entry"
             );
 
-            return;
+            info.message =
+                horse->lost_reason;
+
+            return info;
         }
 
         /*
-         * Пытаемся войти в следующую локацию.
+         * Пытаемся войти
+         * в следующую локацию.
          */
 
         int result = location_enter(
+
             horse,
-            next_location
+
+            next
         );
 
         /*
-         * Если локация заполнена,
-         * лошадь остаётся в текущей.
+         * Если следующая локация заполнена,
+         * лошадь ждет и восстанавливает силы.
          */
 
-        if (result != LOCATION_OK) {
+        if (result == LOCATION_FULL) {
 
             horse->status = WAITING;
 
             horse_rest(horse);
 
-            return;
+            info.message =
+
+                "Next location full; resting";
+
+            return info;
         }
 
         /*
-         * Вход успешен.
+         * Ошибка входа в локацию.
+         */
+
+        if (result == LOCATION_ERROR) {
+
+            terminate_horse(
+
+                simulation,
+
+                horse,
+
+                LOST,
+
+                "location entry error"
+            );
+
+            info.message =
+                horse->lost_reason;
+
+            return info;
+        }
+
+        /*
+         * Успешный вход.
          * Покидаем предыдущую локацию.
          */
 
-        location_leave(horse, location);
+        location_leave(
+
+            horse,
+
+            location
+        );
 
         ++horse->location_index;
 
         horse->position = 0;
 
-        location = next_location;
+        location = next;
+
+        info.message =
+            "Entered new location";
+
+        /*
+         * При входе на гору обнуляем
+         * счетчик времени пребывания.
+         */
+
+        if (location->type == MOUNTAIN) {
+
+            horse->mountain_ticks = 0;
+        }
     }
 
     horse->status = MOVING;
 
     /*
-     * Проверяем время пребывания на горе.
+     * Проверяем лимит времени на горе.
      */
 
     if (location->type == MOUNTAIN) {
 
         ++horse->mountain_ticks;
 
-        if (horse->mountain_ticks > MOUNTAIN_LIMIT) {
+        if (horse->mountain_ticks >
+            MOUNTAIN_LIMIT) {
 
             terminate_horse(
+
                 simulation,
+
                 horse,
-                LOST
+
+                LOST,
+
+                "mountain time limit exceeded"
             );
 
-            return;
+            info.message =
+                horse->lost_reason;
+
+            return info;
         }
     }
 
     /*
-     * Рассчитываем скорость с учётом
-     * текущей локации и погоды.
+     * Определяем, началась ли непосредственно гонка.
      */
 
-    int speed = calculate_speed(
-        simulation,
-        horse,
-        location
-    );
+    bool racing =
+        location->type != MEADOW;
 
     /*
-     * Перемещаем лошадь.
-     * Усталость увеличивается внутри horse_move().
+     * Получаем бонус индивидуальной способности.
      */
 
-    horse_move(
-        horse,
-        speed,
-        location->length
-    );
+    info.ability_percent =
+
+        horse_speed_percent(
+
+            horse,
+
+            racing
+        );
+
+    /*
+     * Расход выносливости в данной локации.
+     */
+
+    int cost =
+        stamina_cost[location->type];
+
+    /*
+     * =====================================
+     * РОССИЙСКИЙ ПРОСЕЛОК
+     * =====================================
+     */
+
+    if (location->type == COUNTRY_ROAD) {
+
+        /*
+         * road_move содержит
+         * критическую секцию.
+         */
+
+        info.road = road_move(
+
+            &simulation->road,
+
+            horse,
+
+            cost
+        );
+
+        info.distance =
+            info.road.distance;
+
+        info.effective_speed =
+            info.road.effective_speed;
+
+        info.message =
+            "Country road";
+
+    } else {
+
+        /*
+         * Обычное движение.
+         */
+
+        info.effective_speed =
+
+            horse_effective_speed(
+
+                horse,
+
+                terrain_percent(
+
+                    simulation,
+
+                    location->type
+                ),
+
+                racing
+            );
+
+        int old_position =
+            horse->position;
+
+        horse_move(
+
+            horse,
+
+            info.effective_speed,
+
+            location->length,
+
+            cost,
+
+            racing
+        );
+
+        info.distance =
+
+            horse->position -
+            old_position;
+    }
 
     /*
      * Проверяем достижение конца локации.
@@ -302,233 +642,531 @@ static void horse_step(Simulation *simulation,
     if (horse->position == location->length) {
 
         if (location->type == MEADOW) {
-            horse->status = READY;
-        }
 
-        if (location->type == SWAMP) {
+            horse->status = READY;
+
+            info.message = "Ready!";
+
+        } else if (location->type == SWAMP) {
 
             terminate_horse(
+
                 simulation,
+
                 horse,
-                FINISHED
+
+                FINISHED,
+
+                NULL
             );
+
+            info.message = "Finished!";
         }
     }
+
+    return info;
 }
 
 /*
- * Функция отдельного потока лошади.
+ * =====================================
+ * ОСНОВНАЯ ФУНКЦИЯ ПОТОКА ЛОШАДИ
+ * =====================================
  */
 
 static void *horse_thread(void *argument)
 {
     WorkerContext *context = argument;
 
-    Simulation *simulation = context->simulation;
-    Horse *horse = context->horse;
+    Simulation *simulation =
+        context->simulation;
+
+    Horse *horse =
+        context->horse;
 
     unsigned long seen_generation = 0;
 
-    pthread_mutex_lock(&simulation->mutex);
+    pthread_mutex_lock(
+        &simulation->mutex
+    );
+
+    printf(
+
+        "[Worker %d] %s ready | %s (%s)\n",
+
+        context->worker_id,
+
+        horse->name,
+
+        horse_ability_name(
+            horse->ability
+        ),
+
+        horse->feature
+    );
+
+#ifdef _WIN32
+
+    printf(
+
+        "[Worker %d] Windows thread ID: %lu\n",
+
+        context->worker_id,
+
+        (unsigned long)GetCurrentThreadId()
+    );
+
+#endif
+
+    /*
+     * Сообщаем главному потоку,
+     * что рабочий поток готов.
+     */
+
+    ++simulation->ready_threads;
+
+    pthread_cond_signal(
+        &simulation->workers_ready
+    );
+
+    /*
+     * Основной цикл потока.
+     *
+     * На каждом такте лошадь
+     * выполняет одно действие.
+     */
 
     for (;;) {
 
         /*
-         * Ожидаем начала нового такта.
+         * Ждем общего сигнала
+         * начала нового такта.
          */
 
-        while (!simulation->stop &&
-               simulation->generation == seen_generation) {
+        while (
+
+            !simulation->stop &&
+
+            simulation->generation ==
+                seen_generation
+
+        ) {
 
             pthread_cond_wait(
+
                 &simulation->work_available,
+
                 &simulation->mutex
             );
         }
 
+        /*
+         * Проверяем сигнал завершения.
+         */
+
         if (simulation->stop) {
+
             break;
         }
 
-        seen_generation = simulation->generation;
+        seen_generation =
+            simulation->generation;
 
         /*
-         * Освобождаем общий mutex.
-         * Лошади выполняют шаг параллельно.
+         * Освобождаем глобальный mutex.
+         *
+         * Теперь рабочие потоки
+         * выполняют действия параллельно.
          */
 
-        pthread_mutex_unlock(&simulation->mutex);
+        pthread_mutex_unlock(
+            &simulation->mutex
+        );
 
-        horse_step(simulation, horse);
+        bool active =
+
+            horse->status != FINISHED &&
+
+            horse->status != LOST;
+
+        StepInfo info = {0};
+
+        if (active) {
+
+            /*
+             * Начало измерения времени.
+             */
+
+            double begin =
+                time_us(simulation);
+
+            /*
+             * Выполняем действие лошади.
+             */
+
+            info = horse_step(
+
+                simulation,
+
+                horse
+            );
+
+            /*
+             * Завершение измерения.
+             */
+
+            horse->last_step_time =
+
+                time_us(simulation) -
+                begin;
+
+            horse->total_step_time +=
+
+                horse->last_step_time;
+        }
 
         /*
-         * Сообщаем главному потоку,
-         * что такт завершён.
+         * Защищаем вывод информации
+         * и общий счетчик завершенных шагов.
          */
 
-        pthread_mutex_lock(&simulation->mutex);
+        pthread_mutex_lock(
+            &simulation->mutex
+        );
 
-        ++simulation->completed;
+        if (active) {
 
-        if (simulation->completed == simulation->count) {
+            printf(
+
+                "[Worker %d] "
+                "%-8s | "
+                "+%d | "
+                "speed=%d | "
+                "stamina=%d->%d/%d | "
+                "%.3f us | "
+                "%s\n",
+
+                context->worker_id,
+
+                horse->name,
+
+                info.distance,
+
+                info.effective_speed,
+
+                info.stamina_before,
+
+                horse->stamina,
+
+                horse->max_stamina,
+
+                horse->last_step_time,
+
+                info.message
+            );
+
+            /*
+             * Вывод срабатывания
+             * скоростной способности.
+             */
+
+            if (info.ability_percent != 100) {
+
+                printf(
+
+                    "  Ability %s: speed %d%%\n",
+
+                    horse_ability_name(
+                        horse->ability
+                    ),
+
+                    info.ability_percent
+                );
+            }
+
+            /*
+             * Вывод работы критической секции.
+             */
+
+            if (info.road.section_index >= 0) {
+
+                printf(
+
+                    "  [CRITICAL SECTION] "
+                    "%s | "
+                    "section=%d | "
+                    "damage=%d->%d%% | "
+                    "applied=%d%%\n",
+
+                    horse->name,
+
+                    info.road.section_index + 1,
+
+                    info.road.damage_before,
+
+                    info.road.damage_after,
+
+                    info.road.applied_damage
+                );
+            }
+        }
+
+        /*
+         * Сообщаем главному потоку
+         * о завершении такта.
+         */
+
+        if (++simulation->completed ==
+            simulation->count) {
 
             pthread_cond_signal(
+
                 &simulation->step_completed
             );
         }
     }
 
-    pthread_mutex_unlock(&simulation->mutex);
+    printf(
+
+        "[Worker %d] %s stopped\n",
+
+        context->worker_id,
+
+        horse->name
+    );
+
+    pthread_mutex_unlock(
+        &simulation->mutex
+    );
 
     return NULL;
 }
 
 /*
- * Получение текстового состояния лошади.
+ * =====================================
+ * ВЫВОД СОСТОЯНИЯ СИМУЛЯЦИИ
+ * =====================================
  */
 
-static const char *status_name(HorseStatus status)
+static void print_simulation(
+    Simulation *simulation)
 {
-    switch (status) {
+    for (int i = 0;
+         i < simulation->count;
+         ++i) {
 
-        case MOVING:
-            return "MOVING";
-
-        case READY:
-            return "READY";
-
-        case WAITING:
-            return "WAITING";
-
-        case FINISHED:
-            return "FINISHED";
-
-        case LOST:
-            return "LOST";
-
-        default:
-            return "UNKNOWN";
-    }
-}
-
-/*
- * Вывод состояния всех лошадей и локаций.
- */
-
-static void print_simulation(const Simulation *simulation,
-                             unsigned long tick)
-{
-    printf("\n====================================\n");
-    printf("Tick %lu\n", tick);
-    printf("====================================\n");
-
-    for (int i = 0; i < simulation->count; ++i) {
-
-        const Horse *horse = &simulation->horses[i];
-
-        const char *location_name = "-";
+        const Horse *horse =
+            &simulation->horses[i];
 
         if (horse->location_index >= 0) {
 
-            location_name =
-                simulation->locations[
+            const Location *loc =
+
+                &simulation->locations[
                     horse->location_index
-                ].name;
+                ];
+
+            printf(
+
+                "%-8s "
+                "%-8s "
+                "%-12s "
+                "%3d/%-3d | "
+                "fatigue=%3d%% | "
+                "mountain=%d\n",
+
+                horse->name,
+
+                horse_status_name(
+                    horse->status
+                ),
+
+                loc->name,
+
+                horse->position,
+
+                loc->length,
+
+                horse->fatigue,
+
+                horse->mountain_ticks
+            );
+
+        } else {
+
+            printf(
+
+                "%-8s "
+                "%-8s | "
+                "fatigue=%3d%% | "
+                "race tick=%lu\n",
+
+                horse->name,
+
+                horse_status_name(
+                    horse->status
+                ),
+
+                horse->fatigue,
+
+                horse->finish_tick
+            );
         }
-
-        printf(
-            "%-8s | %-8s | %-10s | "
-            "Position: %3d | Fatigue: %3d%% | "
-            "Mountain ticks: %d\n",
-
-            horse->name,
-            status_name(horse->status),
-            location_name,
-            horse->position,
-            horse->fatigue,
-            horse->mountain_ticks
-        );
     }
 
-    printf("\nLocations:\n");
+    /*
+     * Вывод заполненности локаций.
+     */
 
-    for (int i = 0; i < LOCATION_COUNT; ++i) {
+    printf("Locations:");
 
-        const Location *location =
+    for (int i = 0;
+         i < LOCATION_COUNT;
+         ++i) {
+
+        const Location *loc =
             &simulation->locations[i];
 
         printf(
-            "%-10s | Horses: %d/%d | Full: %s\n",
 
-            location->name,
-            location->horse_count,
-            location->capacity,
-            location->is_full ? "true" : "false"
+            " %s=%d/%d%s",
+
+            loc->name,
+
+            loc->horse_count,
+
+            loc->capacity,
+
+            loc->is_full
+                ? "*"
+                : ""
         );
     }
 
-    printf(
-        "\nWeather: Foothill = %s | Swamp = %s\n",
+    putchar('\n');
 
-        weather_name(simulation->foothill_weather),
-        weather_name(simulation->swamp_weather)
+    /*
+     * Вывод общего массива проселка.
+     */
+
+    road_print(
+        &simulation->road
+    );
+
+    /*
+     * Вывод погодных условий.
+     */
+
+    printf(
+
+        "Weather: "
+        "Foothill=%s | "
+        "Swamp=%s\n",
+
+        weather_name(
+            simulation->foothill_weather
+        ),
+
+        weather_name(
+            simulation->swamp_weather
+        )
     );
 
     fflush(stdout);
 }
 
 /*
- * Выполнение одного общего такта.
+ * =====================================
+ * ВЫПОЛНЕНИЕ ОДНОГО ОБЩЕГО ТАКТА
+ * =====================================
  */
 
-static void perform_tick(Simulation *simulation,
-                         unsigned long tick)
+static void perform_tick(
+    Simulation *simulation)
 {
-    pthread_mutex_lock(&simulation->mutex);
+    pthread_mutex_lock(
+        &simulation->mutex
+    );
 
     simulation->completed = 0;
 
     ++simulation->generation;
 
     /*
-     * Пробуждаем все потоки лошадей.
+     * Отдельный счетчик тактов гонки,
+     * без учета подготовки на лугу.
+     */
+
+    if (simulation->started) {
+
+        ++simulation->race_tick;
+    }
+
+    printf(
+
+        "\n=== TICK %lu | RACE %lu ===\n",
+
+        simulation->generation,
+
+        simulation->race_tick
+    );
+
+    /*
+     * Пробуждаем все потоки одновременно
+     * в рамках одного общего такта.
      */
 
     pthread_cond_broadcast(
+
         &simulation->work_available
     );
 
     /*
-     * Ожидаем завершения всех потоков.
+     * Главный поток ожидает,
+     * пока лошади завершат свои действия.
      */
 
-    while (simulation->completed < simulation->count) {
+    while (
+
+        simulation->completed <
+        simulation->count
+
+    ) {
 
         pthread_cond_wait(
+
             &simulation->step_completed,
+
             &simulation->mutex
         );
     }
 
     /*
      * Все потоки завершили текущий такт.
-     * Теперь можно безопасно читать их состояние.
+     * Можно безопасно читать их состояние.
      */
 
-    print_simulation(simulation, tick);
+    print_simulation(simulation);
 
-    pthread_mutex_unlock(&simulation->mutex);
+    pthread_mutex_unlock(
+        &simulation->mutex
+    );
 }
 
 /*
- * Проверка готовности всех лошадей.
+ * =====================================
+ * ПРОВЕРКА ГОТОВНОСТИ ВСЕХ ЛОШАДЕЙ
+ * =====================================
  */
 
-static bool all_horses_ready(const Simulation *simulation)
+static bool all_horses_ready(
+    const Simulation *simulation)
 {
-    for (int i = 0; i < simulation->count; ++i) {
+    for (int i = 0;
+         i < simulation->count;
+         ++i) {
 
         if (simulation->horses[i].status != READY) {
+
             return false;
         }
     }
@@ -537,17 +1175,26 @@ static bool all_horses_ready(const Simulation *simulation)
 }
 
 /*
- * Проверка завершения гонки.
+ * =====================================
+ * ПРОВЕРКА ЗАВЕРШЕНИЯ ГОНКИ
+ * =====================================
  */
 
-static bool race_finished(const Simulation *simulation)
+static bool race_finished(
+    const Simulation *simulation)
 {
-    for (int i = 0; i < simulation->count; ++i) {
+    for (int i = 0;
+         i < simulation->count;
+         ++i) {
 
-        HorseStatus status =
-            simulation->horses[i].status;
+        if (
 
-        if (status != FINISHED && status != LOST) {
+            simulation->horses[i].status != FINISHED &&
+
+            simulation->horses[i].status != LOST
+
+        ) {
+
             return false;
         }
     }
@@ -556,298 +1203,639 @@ static bool race_finished(const Simulation *simulation)
 }
 
 /*
- * Остановка всех созданных потоков.
+ * =====================================
+ * ОСТАНОВКА ВСЕХ ПОТОКОВ
+ * =====================================
  */
 
-static void stop_workers(Simulation *simulation,
-                         pthread_t *threads,
-                         int thread_count)
+static void stop_workers(
+
+    Simulation *simulation,
+
+    pthread_t *threads,
+
+    int count)
 {
-    pthread_mutex_lock(&simulation->mutex);
+    pthread_mutex_lock(
+        &simulation->mutex
+    );
 
     simulation->stop = true;
 
     pthread_cond_broadcast(
+
         &simulation->work_available
     );
 
-    pthread_mutex_unlock(&simulation->mutex);
+    pthread_mutex_unlock(
+        &simulation->mutex
+    );
 
-    for (int i = 0; i < thread_count; ++i) {
+    for (int i = 0; i < count; ++i) {
 
-        pthread_join(threads[i], NULL);
+        pthread_join(
+
+            threads[i],
+
+            NULL
+        );
     }
 }
 
 /*
- * Запуск всей симуляции.
+ * =====================================
+ * ИТОГОВЫЕ РЕЗУЛЬТАТЫ ГОНКИ
+ * =====================================
  */
 
-int simulation_run(Horse *horses,
-                   int count,
-                   unsigned seed)
+static void print_results(
+    const Simulation *simulation)
 {
-    if (horses == NULL || count < 2) {
+    int finished = 0;
+
+    int lost = 0;
+
+    puts("\n=== RACE RESULTS ===");
+
+    for (int i = 0;
+         i < simulation->count;
+         ++i) {
+
+        const Horse *horse =
+            &simulation->horses[i];
+
+        printf(
+
+            "RESULT %s %s | "
+            "race_tick=%lu | "
+            "steps=%lu | "
+            "wait=%lu | "
+            "fatigue=%d%% | "
+            "execution=%.3f us",
+
+            horse->name,
+
+            horse_status_name(
+                horse->status
+            ),
+
+            horse->finish_tick,
+
+            horse->race_steps,
+
+            horse->waiting_ticks,
+
+            horse->fatigue,
+
+            horse->total_step_time
+        );
+
+        /*
+         * Определение места лошади.
+         */
+
+        if (horse->status == FINISHED) {
+
+            ++finished;
+
+            int place = 1;
+
+            for (int j = 0;
+                 j < simulation->count;
+                 ++j) {
+
+                if (
+
+                    simulation->horses[j].status ==
+                        FINISHED &&
+
+                    simulation->horses[j].finish_tick <
+                        horse->finish_tick
+
+                ) {
+
+                    ++place;
+                }
+            }
+
+            printf(
+
+                " | place=%d",
+
+                place
+            );
+
+        } else {
+
+            ++lost;
+
+            /*
+             * Вывод причины выбывания.
+             */
+
+            printf(
+
+                " | reason=%s",
+
+                horse->lost_reason
+                    ? horse->lost_reason
+                    : "unknown"
+            );
+        }
+
+        putchar('\n');
+    }
+
+    printf(
+
+        "Finished: %d | Lost: %d\n",
+
+        finished,
+
+        lost
+    );
+}
+
+/*
+ * =====================================
+ * ЗАПУСК СИМУЛЯЦИИ
+ * =====================================
+ */
+
+int simulation_run(
+
+    Horse *horses,
+
+    int count,
+
+    unsigned seed,
+
+    unsigned delay_ms)
+{
+    if (!horses || count < 2) {
+
         return 0;
     }
 
+    /*
+     * Проверка корректности
+     * характеристик лошадей.
+     */
+
     for (int i = 0; i < count; ++i) {
 
-        if (horses[i].speed <= 0) {
+        if (
 
-            fprintf(stderr, "Invalid horse speed\n");
+            horses[i].speed <= 0 ||
+
+            horses[i].max_stamina <= 0 ||
+
+            horses[i].stamina !=
+                horses[i].max_stamina ||
+
+            horses[i].location_index != -1
+
+        ) {
 
             return 0;
         }
     }
 
-    Simulation simulation = {0};
+    Simulation simulation = {
 
-    simulation.horses = horses;
-    simulation.count = count;
+        .horses = horses,
 
-    simulation.started = false;
-    simulation.stop = false;
+        .count = count
+    };
 
-    int initialized_locations = 0;
-    int created_threads = 0;
+    int initialized = 0;
+
+    int created = 0;
 
     int success = 0;
 
     /*
-     * Выделяем память для потоков и контекстов.
+     * Инициализация таймера Windows.
+     */
+
+#ifdef _WIN32
+
+    if (!QueryPerformanceFrequency(
+
+            &simulation.timer_frequency
+
+        )) {
+
+        return 0;
+    }
+
+#endif
+
+    /*
+     * Динамическое выделение памяти
+     * под потоки и их контексты.
      */
 
     pthread_t *threads = calloc(
+
         (size_t)count,
+
         sizeof *threads
     );
 
     WorkerContext *contexts = calloc(
+
         (size_t)count,
+
         sizeof *contexts
     );
 
-    if (threads == NULL || contexts == NULL) {
+    if (!threads || !contexts) {
+
         goto cleanup;
     }
 
     /*
-     * Инициализация синхронизации.
+     * Инициализация mutex симуляции.
      */
 
     if (pthread_mutex_init(
+
             &simulation.mutex,
-            NULL) != 0) {
+
+            NULL
+
+        )) {
 
         goto cleanup;
     }
 
+    /*
+     * Инициализация condition variables.
+     */
+
     if (pthread_cond_init(
+
             &simulation.work_available,
-            NULL) != 0) {
+
+            NULL
+
+        )) {
 
         goto mutex_cleanup;
     }
 
     if (pthread_cond_init(
+
             &simulation.step_completed,
-            NULL) != 0) {
+
+            NULL
+
+        )) {
 
         goto work_cleanup;
     }
 
+    if (pthread_cond_init(
+
+            &simulation.workers_ready,
+
+            NULL
+
+        )) {
+
+        goto step_cleanup;
+    }
+
     /*
-     * Параметры всех локаций.
+     * Инициализация проселочной дороги.
      */
 
-    const char *names[LOCATION_COUNT] = {
+    if (!road_init(
+
+            &simulation.road
+
+        )) {
+
+        goto ready_cleanup;
+    }
+
+    /*
+     * Названия всех локаций.
+     */
+
+    const char *names[] = {
+
         "Meadow",
+
         "Foothill",
+
+        "Country road",
+
         "Mountain",
+
         "Swamp"
     };
 
-    int lengths[LOCATION_COUNT] = {
+    /*
+     * Длины всех локаций.
+     */
+
+    const int lengths[] = {
+
         MEADOW_LENGTH,
+
         FOOTHILL_LENGTH,
+
+        ROAD_LENGTH,
+
         MOUNTAIN_LENGTH,
+
         SWAMP_LENGTH
     };
 
     /*
-     * Создаём все четыре локации.
+     * Создание локаций.
      */
 
-    for (int i = 0; i < LOCATION_COUNT; ++i) {
-
-        int capacity = count;
+    for (int i = 0;
+         i < LOCATION_COUNT;
+         ++i) {
 
         /*
-         * На горе может находиться
-         * максимум половина лошадей.
+         * На гору допускается максимум
+         * половина всех участников.
          */
 
-        if (i == MOUNTAIN) {
-            capacity = count / 2;
-        }
+        int capacity =
+
+            i == MOUNTAIN
+                ? count / 2
+                : count;
 
         if (!location_init(
+
                 &simulation.locations[i],
+
                 names[i],
+
                 (LocationType)i,
+
                 lengths[i],
-                capacity)) {
+
+                capacity
+
+            )) {
 
             goto locations_cleanup;
         }
 
-        ++initialized_locations;
+        ++initialized;
     }
 
     /*
-     * Генерируем независимую погоду
-     * для предгорья и болота.
+     * Инициализация случайной погоды.
+     *
+     * Выполняется до создания потоков.
      */
 
     srand(seed);
 
-    simulation.foothill_weather = weather_random();
+    simulation.foothill_weather =
+        weather_random();
 
-    simulation.swamp_weather = weather_random();
-
-    printf("Simulation seed: %u\n", seed);
-
-    printf(
-        "Foothill weather: %s\n",
-        weather_name(simulation.foothill_weather)
-    );
+    simulation.swamp_weather =
+        weather_random();
 
     printf(
-        "Swamp weather: %s\n",
-        weather_name(simulation.swamp_weather)
+
+        "Seed=%u | "
+        "Foothill=%s | "
+        "Swamp=%s\n",
+
+        seed,
+
+        weather_name(
+            simulation.foothill_weather
+        ),
+
+        weather_name(
+            simulation.swamp_weather
+        )
     );
 
     /*
-     * Помещаем всех лошадей на стартовый луг
-     * и создаём отдельный поток для каждой.
+     * Создание отдельного потока
+     * для каждой загруженной лошади.
      */
 
     for (int i = 0; i < count; ++i) {
 
+        /*
+         * Помещаем лошадь на стартовый луг.
+         */
+
         if (location_enter(
+
                 &horses[i],
-                &simulation.locations[MEADOW])
-                != LOCATION_OK) {
+
+                &simulation.locations[MEADOW]
+
+            ) != LOCATION_OK) {
 
             goto stop;
         }
 
-        horses[i].location_index = MEADOW;
+        horses[i].location_index =
+            MEADOW;
 
-        contexts[i].simulation = &simulation;
-        contexts[i].horse = &horses[i];
+        /*
+         * Создаем контекст потока.
+         */
+
+        contexts[i] = (WorkerContext){
+
+            &simulation,
+
+            &horses[i],
+
+            i + 1
+        };
+
+        /*
+         * Создаем поток.
+         */
 
         int error = pthread_create(
+
             &threads[i],
+
             NULL,
+
             horse_thread,
+
             &contexts[i]
         );
 
-        if (error != 0) {
+        if (error) {
 
             fprintf(
+
                 stderr,
-                "Thread creation error: %d\n",
+
+                "pthread_create: %d\n",
+
                 error
             );
 
             goto stop;
         }
 
-        ++created_threads;
+        ++created;
     }
-
-    puts("\nHorses are preparing...");
 
     /*
-     * Основной цикл симуляции.
+     * =====================================
+     * БАРЬЕР ОБЩЕГО СТАРТА
+     * =====================================
      */
 
-  for (unsigned long tick = 1; ; ++tick) {
-
-    perform_tick(&simulation, tick);
-
-    if (!simulation.started &&
-        all_horses_ready(&simulation)) {
-
-        simulation.started = true;
-
-        puts("\nAll horses are ready!");
-        puts("Race begins!");
-    }
-
-    if (race_finished(&simulation)) {
-        break;
-    }
-
-    Sleep(TICK_DELAY_MS);
-}
+    pthread_mutex_lock(
+        &simulation.mutex
+    );
 
     /*
-     * Итоговые результаты.
+     * Главный поток не запускает симуляцию,
+     * пока все рабочие потоки не готовы.
      */
 
-    puts("\n====================================");
-    puts("RACE RESULTS");
-    puts("====================================");
+    while (simulation.ready_threads < count) {
 
-    int finished_count = 0;
-    int lost_count = 0;
+        pthread_cond_wait(
 
-    for (int i = 0; i < count; ++i) {
+            &simulation.workers_ready,
 
-        printf(
-            "%s: %s\n",
-            horses[i].name,
-            status_name(horses[i].status)
+            &simulation.mutex
         );
+    }
 
-        if (horses[i].status == FINISHED) {
-            ++finished_count;
+    pthread_mutex_unlock(
+        &simulation.mutex
+    );
+
+    puts(
+
+        "All workers ready. "
+        "Horses are preparing..."
+    );
+
+    /*
+     * =====================================
+     * ОСНОВНОЙ ЦИКЛ СИМУЛЯЦИИ
+     * =====================================
+     */
+
+    for (;;) {
+
+        /*
+         * Выполняем один такт.
+         */
+
+        perform_tick(&simulation);
+
+        /*
+         * Гонка начинается, когда
+         * все лошади готовы.
+         */
+
+        if (
+
+            !simulation.started &&
+
+            all_horses_ready(&simulation)
+
+        ) {
+
+            simulation.started = true;
+
+            puts(
+
+                "All horses ready. "
+                "Race begins!"
+            );
         }
 
-        if (horses[i].status == LOST) {
-            ++lost_count;
+        /*
+         * Гонка завершается, когда
+         * все участники финишировали
+         * или выбыли.
+         */
+
+        if (race_finished(&simulation)) {
+
+            break;
+        }
+
+        /*
+         * Постепенное отображение.
+         *
+         * Mutex симуляции не удерживается.
+         */
+
+        if (delay_ms) {
+
+            delay_tick(delay_ms);
         }
     }
 
-    printf("\nFinished horses: %d\n", finished_count);
-    printf("Lost horses: %d\n", lost_count);
+    /*
+     * Вывод результатов.
+     */
+
+    print_results(&simulation);
 
     success = 1;
 
     /*
-     * Освобождение ресурсов.
+     * =====================================
+     * ОСВОБОЖДЕНИЕ РЕСУРСОВ
+     * =====================================
      */
 
 stop:
 
     stop_workers(
+
         &simulation,
+
         threads,
-        created_threads
+
+        created
     );
 
 locations_cleanup:
 
-    for (int i = 0; i < initialized_locations; ++i) {
+    for (int i = 0;
+         i < initialized;
+         ++i) {
 
         location_destroy(
+
             &simulation.locations[i]
         );
     }
+
+    road_destroy(
+        &simulation.road
+    );
+
+ready_cleanup:
+
+    pthread_cond_destroy(
+        &simulation.workers_ready
+    );
+
+step_cleanup:
 
     pthread_cond_destroy(
         &simulation.step_completed
@@ -868,6 +1856,7 @@ mutex_cleanup:
 cleanup:
 
     free(threads);
+
     free(contexts);
 
     return success;
